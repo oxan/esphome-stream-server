@@ -12,6 +12,7 @@
 #include "esphome/components/sensor/sensor.h"
 #endif
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +23,8 @@ public:
     explicit StreamServerComponent(esphome::uart::UARTComponent *stream) : stream_{stream} {}
     void set_uart_parent(esphome::uart::UARTComponent *parent) { this->stream_ = parent; }
     void set_buffer_size(size_t size) { this->buf_size_ = size; }
+    void set_bind_address(const std::string &address) { this->bind_address_ = address; }
+    void add_allowed_client(const std::string &address) { this->allowed_client_strings_.push_back(address); }
 
 #ifdef USE_BINARY_SENSOR
     void set_connected_sensor(esphome::binary_sensor::BinarySensor *connected) { this->connected_sensor_ = connected; }
@@ -41,6 +44,7 @@ public:
 
 protected:
     void publish_sensor();
+    bool is_client_allowed_(const struct sockaddr *client_addr) const;
 
     void accept();
     void cleanup();
@@ -64,6 +68,12 @@ protected:
     esphome::uart::UARTComponent *stream_{nullptr};
     uint16_t port_;
     size_t buf_size_;
+    /// Local IPv4 address to listen on. Empty means all addresses (the default).
+    std::string bind_address_{};
+    /// IPv4 addresses allowed to connect, as configured. Empty means all clients (the default).
+    std::vector<std::string> allowed_client_strings_{};
+    /// The same addresses parsed in setup(), in network byte order.
+    std::vector<uint32_t> allowed_clients_{};
 
 #ifdef USE_BINARY_SENSOR
     esphome::binary_sensor::BinarySensor *connected_sensor_;

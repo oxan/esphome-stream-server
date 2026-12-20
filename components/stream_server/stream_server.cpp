@@ -8,9 +8,57 @@
 #include "esphome/components/network/util.h"
 #include "esphome/components/socket/socket.h"
 
+#include <cerrno>
+#include <cstring>
+
 static const char *TAG = "stream_server";
 
 using namespace esphome;
+
+/// Parse a dotted-quad IPv4 address into network byte order. Returns false if it is not a valid address.
+/// Done by hand so it does not depend on inet_pton(), which is not declared by every socket implementation.
+static bool parse_ipv4(const std::string &address, uint32_t *out) {
+    uint32_t result = 0;
+    size_t start = 0;
+    for (int part = 0; part < 4; part++) {
+        size_t end = part == 3 ? address.size() : address.find('.', start);
+        if (end == std::string::npos || end <= start || end - start > 3)
+            return false;
+        uint32_t value = 0;
+        for (size_t i = start; i < end; i++) {
+            if (address[i] < '0' || address[i] > '9')
+                return false;
+            value = value * 10 + (address[i] - '0');
+        }
+        if (value > 255)
+            return false;
+        result = (result << 8) | value;
+        start = end + 1;
+    }
+    *out = htonl(result);
+    return true;
+}
+
+/// Extract the IPv4 address of a peer from the sockaddr returned by accept(), in network byte order.
+/// Handles AF_INET and, on dual-stack sockets, IPv4-mapped AF_INET6 peers (::ffff:a.b.c.d).
+static bool sockaddr_ipv4(const struct sockaddr *addr, uint32_t *out) {
+    if (addr->sa_family == AF_INET) {
+        *out = reinterpret_cast<const struct sockaddr_in *>(addr)->sin_addr.s_addr;
+        return true;
+    }
+#if (defined(LWIP_IPV6) && LWIP_IPV6) || (defined(USE_NETWORK_IPV6) && USE_NETWORK_IPV6)
+    if (addr->sa_family == AF_INET6) {
+        const uint8_t *bytes =
+            reinterpret_cast<const uint8_t *>(&reinterpret_cast<const struct sockaddr_in6 *>(addr)->sin6_addr);
+        static const uint8_t V4_MAPPED_PREFIX[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (memcmp(bytes, V4_MAPPED_PREFIX, sizeof(V4_MAPPED_PREFIX)) == 0) {
+            memcpy(out, bytes + sizeof(V4_MAPPED_PREFIX), sizeof(*out));
+            return true;
+        }
+    }
+#endif
+    return false;
+}
 
 void StreamServerComponent::setup() {
     ESP_LOGCONFIG(TAG, "Setting up stream server...");
@@ -18,12 +66,40 @@ void StreamServerComponent::setup() {
     // The make_unique() wrapper doesn't like arrays, so initialize the unique_ptr directly.
     this->buf_ = std::unique_ptr<uint8_t[]>{new uint8_t[this->buf_size_]};
 
-    struct sockaddr_storage bind_addr;
+    // Parse the allowed client addresses once. Invalid entries are dropped, which fails closed:
+    // a client can only be admitted by matching a parsed entry.
+    this->allowed_clients_.clear();
+    for (const std::string &client : this->allowed_client_strings_) {
+        uint32_t ipv4;
+        if (parse_ipv4(client, &ipv4)) {
+            this->allowed_clients_.push_back(ipv4);
+        } else {
+            ESP_LOGE(TAG, "Invalid allowed_clients address: %s", client.c_str());
+        }
+    }
+
+    struct sockaddr_storage bind_addr {};
+    socklen_t bind_addrlen = 0;
+    if (!this->bind_address_.empty()) {
+        // Listen only on one local address, e.g. the address of a VPN interface.
+        uint32_t bind_ipv4;
+        if (!parse_ipv4(this->bind_address_, &bind_ipv4)) {
+            ESP_LOGE(TAG, "Invalid bind_address: %s", this->bind_address_.c_str());
+            this->mark_failed();
+            return;
+        }
+        auto *addr4 = reinterpret_cast<struct sockaddr_in *>(&bind_addr);
+        addr4->sin_family = AF_INET;
+        addr4->sin_addr.s_addr = bind_ipv4;
+        addr4->sin_port = htons(this->port_);
+        bind_addrlen = sizeof(struct sockaddr_in);
+    } else {
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2023, 4, 0)
-    socklen_t bind_addrlen = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr), this->port_);
+        bind_addrlen = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr), this->port_);
 #else
-    socklen_t bind_addrlen = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr), htons(this->port_));
+        bind_addrlen = socket::set_sockaddr_any(reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr), htons(this->port_));
 #endif
+    }
 
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)    
     this->socket_ = socket::socket_ip_loop_monitored(SOCK_STREAM, PF_INET).release();    
@@ -32,13 +108,27 @@ void StreamServerComponent::setup() {
 #endif 
       
     this->socket_->setblocking(false);
-    this->socket_->bind(reinterpret_cast<struct sockaddr *>(&bind_addr), bind_addrlen);
-    this->socket_->listen(8);
+    int err = this->socket_->bind(reinterpret_cast<struct sockaddr *>(&bind_addr), bind_addrlen);
+    if (err == 0)
+        err = this->socket_->listen(8);
+    if (err != 0 && !this->bind_address_.empty()) {
+        // Most likely the address is not assigned to any local interface. Fail instead of silently
+        // not listening, and drop the socket so loop() does not use it.
+        ESP_LOGE(TAG, "Failed to listen on %s:%u (err=%d, errno=%d)", this->bind_address_.c_str(), this->port_, err, errno);
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
+        delete this->socket_;
+#endif
+        this->socket_ = nullptr;
+        this->mark_failed();
+        return;
+    }
 
     this->publish_sensor();
 }
 
 void StreamServerComponent::loop() {
+    if (this->socket_ == nullptr)
+        return;
     this->accept();
     this->read();
     this->flush();
@@ -48,11 +138,21 @@ void StreamServerComponent::loop() {
 
 void StreamServerComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "Stream Server:");
+    if (!this->bind_address_.empty()) {
+        ESP_LOGCONFIG(TAG, "  Address: %s:%u", this->bind_address_.c_str(), this->port_);
+    } else {
 #if ESPHOME_VERSION_CODE >= VERSION_CODE(2025, 11, 0)
-    ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address(), this->port_);
+        ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address(), this->port_);
 #else
-    ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address().c_str(), this->port_);
+        ESP_LOGCONFIG(TAG, "  Address: %s:%u", esphome::network::get_use_address().c_str(), this->port_);
 #endif
+    }
+    if (!this->allowed_client_strings_.empty()) {
+        ESP_LOGCONFIG(TAG, "  Allowed clients:");
+        for (const std::string &client : this->allowed_client_strings_) {
+            ESP_LOGCONFIG(TAG, "    %s", client.c_str());
+        }
+    }
 #ifdef USE_BINARY_SENSOR
     LOG_BINARY_SENSOR("  ", "Connected:", this->connected_sensor_);
 #endif
@@ -82,6 +182,20 @@ void StreamServerComponent::publish_sensor() {
 #endif
 }
 
+bool StreamServerComponent::is_client_allowed_(const struct sockaddr *client_addr) const {
+    if (this->allowed_client_strings_.empty())
+        return true;
+
+    uint32_t peer_ipv4;
+    if (!sockaddr_ipv4(client_addr, &peer_ipv4))
+        return false;
+    for (uint32_t allowed : this->allowed_clients_) {
+        if (peer_ipv4 == allowed)
+            return true;
+    }
+    return false;
+}
+
 void StreamServerComponent::accept() {
     struct sockaddr_storage client_addr;
     socklen_t client_addrlen = sizeof(client_addr);
@@ -98,6 +212,12 @@ void StreamServerComponent::accept() {
 #else
     std::string identifier = socket->getpeername();
 #endif
+
+    if (!this->is_client_allowed_(reinterpret_cast<const struct sockaddr *>(&client_addr))) {
+        ESP_LOGW(TAG, "Rejected client %s: not in allowed_clients", identifier.c_str());
+        socket->close();
+        return;
+    }
 
     this->clients_.emplace_back(std::move(socket), identifier, this->buf_head_);
     ESP_LOGD(TAG, "New client connected from %s", identifier.c_str());
