@@ -12,6 +12,9 @@ DEPENDENCIES = ["uart", "network"]
 
 MULTI_CONF = True
 
+CONF_BIND_ADDRESS = "bind_address"
+CONF_ALLOWED_CLIENTS = "allowed_clients"
+
 ns = cg.global_ns
 StreamServerComponent = ns.class_("StreamServerComponent", cg.Component)
 
@@ -31,6 +34,10 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BUFFER_SIZE, default=128): cv.All(
                 cv.positive_int, validate_buffer_size
             ),
+            cv.Optional(CONF_BIND_ADDRESS): cv.ipv4address,
+            cv.Optional(CONF_ALLOWED_CLIENTS, default=[]): cv.ensure_list(
+                cv.ipv4address
+            ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
@@ -42,6 +49,11 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_buffer_size(config[CONF_BUFFER_SIZE]))
+
+    if CONF_BIND_ADDRESS in config:
+        cg.add(var.set_bind_address(str(config[CONF_BIND_ADDRESS])))
+    for client in config[CONF_ALLOWED_CLIENTS]:
+        cg.add(var.add_allowed_client(str(client)))
 
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)

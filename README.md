@@ -80,3 +80,31 @@ stream_server:
 ```
 
 [uart-config]: https://esphome.io/components/uart.html#configuration-variables
+
+Access control
+--------------
+By default the server listens on all local addresses and accepts connections from any client. Two optional
+settings can restrict this, for example when the serial port should only be reachable through a VPN such as
+WireGuard:
+
+* `bind_address`: local IPv4 address to listen on. When set, the port is only reachable through the network
+  interface that has this address, for example the address of a WireGuard interface. If the address cannot be
+  bound, the component is marked as failed and logs an error.
+* `allowed_clients`: list of client IPv4 addresses that may connect. Connections from any other address are
+  closed immediately and a warning is logged. An empty list (the default) allows every client.
+
+Both options are IPv4 only, and omitting them keeps the previous behaviour.
+
+```yaml
+stream_server:
+  port: 6638
+  # Only listen on this device's WireGuard address
+  bind_address: 192.0.2.2
+  # Only accept the WireGuard peer
+  allowed_clients:
+    - 192.0.2.1
+```
+
+Note that `allowed_clients` checks the source address of the TCP connection, which can be spoofed on a network
+the attacker controls. It is a convenience restriction, not authentication. Use it together with `bind_address`
+and an encrypted tunnel if the serial port must not be exposed.
